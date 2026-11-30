@@ -19,6 +19,14 @@ Open `http://localhost:3001` (or the port shown by Next.js). The UI uses a
 Next.js server route to proxy the Nest API, so browser CORS configuration is not
 needed.
 
+Set `NEXT_PUBLIC_GOOGLE_CLIENT_ID` in `.env.local` and the same
+`GOOGLE_CLIENT_ID` in the Nest backend. Create a Google OAuth web client and
+add `http://localhost:3001` plus your deployed app origin as authorized
+JavaScript origins. The backend also needs `AUTH_SESSION_SECRET` set to a
+random secret of at least 32 characters. Google is the only sign-in method;
+sign-in persists for 14 days in an HttpOnly cookie, and the active conversation
+reopens from account-scoped MongoDB history after a refresh.
+
 Text responses stream from `/chat/stream`. Turn on **Tools** in the composer to
 use the tool-enabled `/chat` endpoint; tool calls currently return as a complete
 response rather than streaming token by token. Attach one PNG, JPEG, or WebP
@@ -26,10 +34,10 @@ image up to 8 MB for vision prompts.
 
 ## History and files
 
-The left sidebar shows up to 50 recent threads this browser has used. It stores
-their random `conversationId` values locally and loads each thread from MongoDB
-through the Nest chat history route. Selecting a thread loads its saved turns
-and reuses its `conversationId` for follow-up messages.
+The left sidebar lists up to 50 threads for the signed-in Google account from
+MongoDB. Selecting a thread loads its saved turns and reuses its
+`conversationId` for follow-up messages. The last open thread is restored after
+a page refresh.
 
 Open **Files & editor** to import Markdown or code files, create an untitled
 Markdown document, preview Markdown, view code, edit text, download changes, or

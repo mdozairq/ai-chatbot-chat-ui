@@ -1,18 +1,23 @@
-export async function GET(request: Request) {
+import { NextRequest } from 'next/server';
+
+export async function GET(request: NextRequest) {
   const backendUrl = (
     process.env.CHAT_BACKEND_URL || 'http://localhost:3000'
   ).replace(/\/+$/, '');
   const incomingUrl = new URL(request.url);
   const conversationId = incomingUrl.searchParams.get('conversationId');
-  if (!conversationId) {
-    return Response.json({ error: 'conversationId is required' }, { status: 400 });
-  }
-  const path = `/chat/conversations/${encodeURIComponent(conversationId)}`;
+  const path = conversationId
+    ? `/chat/conversations/${encodeURIComponent(conversationId)}`
+    : '/chat/conversations?limit=50';
 
   try {
+    const sessionToken = request.cookies.get('ozzy_session')?.value;
     const upstream = await fetch(`${backendUrl}${path}`, {
       cache: 'no-store',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+      },
     });
     return new Response(await upstream.text(), {
       status: upstream.status,

@@ -2,6 +2,7 @@
 
 import { Children, isValidElement, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import Image from "next/image";
+import Script from "next/script";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -50,12 +51,27 @@ type CompleteResult = {
   usage?: { totalTokens?: number };
 };
 
+type SignedInUser = { sub: string; email: string; name?: string; picture?: string };
+type GoogleCredentialResponse = { credential: string };
+type GoogleIdentityApi = {
+  accounts: {
+    id: {
+      initialize(options: { client_id: string; callback: (response: GoogleCredentialResponse) => void }): void;
+      renderButton(element: HTMLElement, options: { theme: "filled_black" | "outline"; size: "large"; shape: "pill"; text: "signin_with"; width: number }): void;
+    };
+  };
+};
+
+declare global {
+  interface Window { google?: GoogleIdentityApi }
+}
+
 const starterPrompts = [
   "Summarize the main ideas in a clear way",
   "Explain a difficult topic with a simple example",
   "Help me think through a problem step by step",
 ];
-const knownConversationsKey = "chat-ui:known-conversations";
+const activeConversationKey = "chat-ui:active-conversation";
 
 function plainJavaScriptResponse(content: string) {
   const source = content.trim();
@@ -88,34 +104,48 @@ function CodeViewer({ code, language }: { code: string; language: string }) {
 }
 
 async function loadKnownConversations(): Promise<ConversationSummary[]> {
-  const ids = JSON.parse(localStorage.getItem(knownConversationsKey) ?? "[]") as unknown;
-  const knownIds = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
-  const turnsByConversation = await Promise.all(knownIds.map(async (id) => {
-    const response = await fetch(`/api/chat/history?conversationId=${encodeURIComponent(id)}`, { cache: "no-store" });
-    if (!response.ok) return null;
-    const envelope = await response.json() as { data?: unknown };
-    const data = envelope.data;
-    const turns = Array.isArray(data) ? data as SavedTurn[] : [];
-    if (!turns.length) return null;
-    const firstPrompt = turns.find((turn) => turn.request?.prompt)?.request?.prompt;
-    const latest = turns[turns.length - 1];
-    return {
-      conversationId: id,
-      title: firstPrompt || "Image conversation",
-      lastActivity: latest.createdAt ?? "",
-      turnCount: turns.length,
-      totalTokens: turns.reduce((total, turn) => total + (turn.tokenUsage?.totalTokens ?? 0), 0),
-      model: latest.resolvedModel,
-    } satisfies ConversationSummary;
-  }));
-  return turnsByConversation
-    .flatMap((thread) => thread ? [thread] : [])
-    .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  const response = await fetch("/api/chat/history", { cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load conversation history.");
+  const envelope = await response.json() as { data?: unknown };
+  return Array.isArray(envelope.data) ? envelope.data as ConversationSummary[] : [];
+}
+
+async function loadConversationTurns(conversationId: string): Promise<SavedTurn[]> {
+  const response = await fetch(`/api/chat/history?conversationId=${encodeURIComponent(conversationId)}`, { cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load this conversation.");
+  const envelope = await response.json() as { data?: unknown };
+  return Array.isArray(envelope.data) ? envelope.data as SavedTurn[] : [];
+}
+
+function savedTurnsToMessages(turns: SavedTurn[]): Message[] {
+  return turns.flatMap((turn) => {
+    const prompt = turn.request?.prompt ?? "";
+    const imageCount = turn.request?.images?.length ?? 0;
+    const user: Message = {
+      id: `${turn.requestId}-user`,
+      role: "user",
+      content: prompt || (imageCount ? "What is in this image?" : ""),
+      imageNote: imageCount ? `${imageCount} image attachment${imageCount === 1 ? "" : "s"}` : undefined,
+    };
+    const answer: Message = {
+      id: `${turn.requestId}-assistant`,
+      role: "assistant",
+      content: turn.response?.reply ?? turn.error?.message ?? "Request did not complete.",
+      error: turn.status === "failed",
+    };
+    return [user, answer];
+  });
 }
 
 export default function Home() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [auth, setAuth] = useState<{ user: SignedInUser } | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [googleReady, setGoogleReady] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [input, setInput] = useState("");
   const [image, setImage] = useState<{ name: string; dataUrl: string } | null>(null);
   const [conversationId, setConversationId] = useState<string | undefined>();
@@ -134,6 +164,9 @@ export default function Home() {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const workspaceFileRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const googleButtonRef = useRef<HTMLDivElement | null>(null);
+  const googleInitializedRef = useRef(false);
+  const signInCallbackRef = useRef<(credential: string) => void>(() => undefined);
 
   useEffect(() => {
     Promise.resolve().then(() => {
@@ -152,25 +185,79 @@ export default function Home() {
     setTheme(nextTheme);
   }
 
+  const signInWithGoogle = useCallback(async (credential: string) => {
+    setAuthLoading(true);
+    setAuthError("");
+    try {
+      const response = await fetch("/api/auth/google", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ credential }),
+      });
+      const result = await response.json() as { data?: SignedInUser; message?: string };
+      if (!response.ok || !result.data?.sub || !result.data.email) {
+        throw new Error(result.message || "Google sign-in could not be verified.");
+      }
+      setAuth({ user: result.data });
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Google sign-in failed.");
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    signInCallbackRef.current = (credential) => { void signInWithGoogle(credential); };
+  }, [signInWithGoogle]);
+
+  useEffect(() => {
+    const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+    const google = window.google;
+    const button = googleButtonRef.current;
+    if (auth || !googleReady || !clientId || !google || !button) return;
+    if (!googleInitializedRef.current) {
+      google.accounts.id.initialize({
+        client_id: clientId,
+        callback: (response) => signInCallbackRef.current(response.credential),
+      });
+      googleInitializedRef.current = true;
+    }
+    button.replaceChildren();
+    google.accounts.id.renderButton(button, {
+      theme: theme === "dark" ? "filled_black" : "outline",
+      size: "large",
+      shape: "pill",
+      text: "signin_with",
+      width: Math.min(300, Math.max(220, button.clientWidth)),
+    });
+  }, [auth, googleReady, theme]);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/session", { cache: "no-store" })
+      .then((response) => response.ok ? response.json() as Promise<{ data?: SignedInUser }> : null)
+      .then((result) => {
+        if (active && result?.data?.sub && result.data.email) setAuth({ user: result.data });
+      })
+      .catch(() => undefined)
+      .finally(() => { if (active) setAuthChecked(true); });
+    return () => { active = false; };
+  }, []);
+
   const refreshConversations = useCallback(async () => {
+    if (!auth) return;
     try {
       setConversations(await loadKnownConversations());
     } catch {
       // The chat can still be used when Mongo history is unavailable.
     }
-  }, []);
-
-  useEffect(() => {
-    loadKnownConversations().then(setConversations).catch(() => undefined);
-  }, []);
+  }, [auth]);
 
   function rememberConversation(id: string) {
     try {
-      const saved = JSON.parse(localStorage.getItem(knownConversationsKey) ?? "[]") as unknown;
-      const ids = Array.isArray(saved) ? saved.filter((item): item is string => typeof item === "string") : [];
-      localStorage.setItem(knownConversationsKey, JSON.stringify([id, ...ids.filter((item) => item !== id)].slice(0, 50)));
+      localStorage.setItem(activeConversationKey, id);
     } catch {
-      // History remains available for this session even if browser storage is disabled.
+      // Server-side chat history remains available if browser storage is disabled.
     }
   }
 
@@ -187,6 +274,7 @@ export default function Home() {
         setUsageLabel("");
         setNotice("");
         setIsLoading(false);
+        try { localStorage.removeItem(activeConversationKey); } catch { /* Browser storage may be unavailable. */ }
       }
     }
     window.addEventListener("keydown", onShortcut);
@@ -207,6 +295,8 @@ export default function Home() {
     setUsageLabel("");
     setNotice("");
     setIsLoading(false);
+    setMobileNavOpen(false);
+    try { localStorage.removeItem(activeConversationKey); } catch { /* Browser storage may be unavailable. */ }
   }
 
   async function openConversation(thread: ConversationSummary) {
@@ -219,28 +309,17 @@ export default function Home() {
         `/api/chat/history?conversationId=${encodeURIComponent(thread.conversationId)}`,
         { cache: "no-store" },
       );
+      if (response.status === 401) {
+        setAuth(null);
+        throw new Error("Your Google sign-in expired. Sign in again to continue.");
+      }
       if (!response.ok) throw new Error("Could not load this conversation.");
       const envelope = await response.json() as { data?: SavedTurn[] };
       const turns = Array.isArray(envelope.data) ? envelope.data : [];
-      const loadedMessages = turns.flatMap((turn) => {
-        const prompt = turn.request?.prompt ?? "";
-        const imageCount = turn.request?.images?.length ?? 0;
-        const user: Message = {
-          id: `${turn.requestId}-user`,
-          role: "user",
-          content: prompt || (imageCount ? "What is in this image?" : ""),
-          imageNote: imageCount ? `${imageCount} image attachment${imageCount === 1 ? "" : "s"}` : undefined,
-        };
-        const answer: Message = {
-          id: `${turn.requestId}-assistant`,
-          role: "assistant",
-          content: turn.response?.reply ?? turn.error?.message ?? "Request did not complete.",
-          error: turn.status === "failed",
-        };
-        return [user, answer];
-      });
       setConversationId(thread.conversationId);
-      setMessages(loadedMessages);
+      rememberConversation(thread.conversationId);
+      setMobileNavOpen(false);
+      setMessages(savedTurnsToMessages(turns));
       setUsageLabel(`${thread.turnCount} turn${thread.turnCount === 1 ? "" : "s"} · ${thread.totalTokens.toLocaleString()} tokens`);
       setInput("");
       setImage(null);
@@ -249,6 +328,32 @@ export default function Home() {
       setNotice(error instanceof Error ? error.message : "Could not load this conversation.");
     }
   }
+
+  useEffect(() => {
+    if (!auth) {
+      Promise.resolve().then(() => setConversations([]));
+      return;
+    }
+    let active = true;
+    loadKnownConversations().then(async (threads) => {
+      if (!active) return;
+      setConversations(threads);
+      const savedId = localStorage.getItem(activeConversationKey);
+      const savedThread = threads.find((thread) => thread.conversationId === savedId);
+      if (!savedThread) return;
+      try {
+        const turns = await loadConversationTurns(savedThread.conversationId);
+        if (!active) return;
+        setConversationId(savedThread.conversationId);
+        setMessages(savedTurnsToMessages(turns));
+        setUsageLabel(`${savedThread.turnCount} turn${savedThread.turnCount === 1 ? "" : "s"} · ${savedThread.totalTokens.toLocaleString()} tokens`);
+        requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" }));
+      } catch {
+        localStorage.removeItem(activeConversationKey);
+      }
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [auth]);
 
   async function loadWorkspaceFiles(event: ChangeEvent<HTMLInputElement>) {
     const chosen = Array.from(event.target.files ?? []);
@@ -375,7 +480,9 @@ export default function Home() {
     try {
       const response = await fetch(useTools ? "/api/chat/complete" : "/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+        },
         body: JSON.stringify({
           prompt: userMessage.content,
           ...(imageDataUrl ? { images: [imageDataUrl] } : {}),
@@ -384,6 +491,10 @@ export default function Home() {
         signal: controller.signal,
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          setAuth(null);
+          throw new Error("Your Google sign-in expired. Sign in again to continue.");
+        }
         const body = await response.text();
         throw new Error(body || `Request failed (${response.status})`);
       }
@@ -446,6 +557,21 @@ export default function Home() {
     window.setTimeout(() => setCopiedId(null), 1400);
   }
 
+  function signOut() {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    setAuth(null);
+    setMessages([]);
+    setConversationId(undefined);
+    setConversations([]);
+    setInput("");
+    setImage(null);
+    setUsageLabel("");
+    setNotice("");
+    setIsLoading(false);
+    void fetch("/api/auth/logout", { method: "POST" });
+  }
+
   const selectedFile = workspaceFiles.find((file) => file.id === selectedFileId);
   const selectedIsMarkdown = !!selectedFile && /\.(md|markdown)$/i.test(selectedFile.name);
 
@@ -455,9 +581,37 @@ export default function Home() {
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
+  if (!authChecked) {
+    return <main className="auth-screen"><section className="auth-card"><div className="auth-brand"><span className="brand-mark">o</span><span>ozzy<span className="brand-dot">.</span></span></div><p className="auth-loading">Restoring your session…</p></section></main>;
+  }
+
+  if (!auth) {
+    return (
+      <>
+        <Script src="https://accounts.google.com/gsi/client" strategy="afterInteractive" onLoad={() => setGoogleReady(true)} />
+        <main className="auth-screen">
+          <section className="auth-card">
+            <div className="auth-brand"><span className="brand-mark">o</span><span>ozzy<span className="brand-dot">.</span></span></div>
+            <p className="auth-eyebrow">YOUR PRIVATE AI WORKSPACE</p>
+            <h1>Sign in to Ozzy</h1>
+            <p className="auth-description">Continue with your Google account to access your chats and assistant.</p>
+            {authError && <p className="auth-error" role="alert">{authError}</p>}
+            <div className="google-button-area">
+              <div ref={googleButtonRef} />
+              {authLoading && <span className="auth-loading">Verifying your Google account…</span>}
+              {!process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID && <span className="auth-loading">Set NEXT_PUBLIC_GOOGLE_CLIENT_ID to enable Google sign-in.</span>}
+            </div>
+            <p className="auth-provider-note">Google is the only sign-in method.</p>
+          </section>
+        </main>
+      </>
+    );
+  }
+
   return (
     <main className="chat-shell">
-      <aside className="sidebar">
+      {mobileNavOpen && <button className="mobile-backdrop" onClick={() => setMobileNavOpen(false)} aria-label="Close navigation menu" />}
+      <aside className={`sidebar ${mobileNavOpen ? "sidebar-open" : ""}`}>
         <a className="brand" href="#" aria-label="Ozzy home">
           <span className="brand-mark">o</span>
           <span>ozzy<span className="brand-dot">.</span></span>
@@ -487,17 +641,17 @@ export default function Home() {
         <div className="sidebar-bottom">
           <div className="connection-indicator"><span /> Streaming API</div>
           <div className="profile-card">
-            <div className="avatar">A</div>
-            <div><strong>Ozzy</strong><small>Personal assistant</small></div>
-            <span className="profile-menu">···</span>
+            {auth.user.picture ? <Image className="avatar profile-picture" src={auth.user.picture} alt="" width={29} height={29} unoptimized /> : <div className="avatar">{(auth.user.name || auth.user.email).slice(0, 1).toUpperCase()}</div>}
+            <div><strong>{auth.user.name || "Google account"}</strong><small>{auth.user.email}</small></div>
+            <button className="profile-menu sign-out-button" onClick={signOut}>Sign out</button>
           </div>
         </div>
       </aside>
 
       <section className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>Assistant</strong></div>
-          <div className="topbar-right"><span className="live-pill"><span /> LIVE</span><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`} title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}>{theme === "dark" ? "☼ Light" : "☾ Dark"}</button><button className={`workspace-toggle ${workspaceOpen ? "workspace-toggle-active" : ""}`} onClick={() => setWorkspaceOpen((open) => !open)}><span>▤</span> Files & editor</button></div>
+          <div className="topbar-start"><button className="mobile-menu" onClick={() => setMobileNavOpen(true)} aria-label="Open navigation menu">☰</button><div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>Assistant</strong></div></div>
+          <div className="topbar-right"><span className="live-pill"><span /> LIVE</span><button className="theme-toggle" onClick={toggleTheme} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`} title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}><span className="theme-toggle-wide">{theme === "dark" ? "☼ Light" : "☾ Dark"}</span><span className="theme-toggle-compact">{theme === "dark" ? "☼" : "☾"}</span></button><button className={`workspace-toggle ${workspaceOpen ? "workspace-toggle-active" : ""}`} onClick={() => setWorkspaceOpen((open) => !open)}><span>▤</span><span className="workspace-label">Files & editor</span></button></div>
         </header>
 
         <div className="conversation" aria-live="polite">
