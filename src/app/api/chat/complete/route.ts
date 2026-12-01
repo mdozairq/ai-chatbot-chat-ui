@@ -1,5 +1,7 @@
 import { NextRequest } from 'next/server';
 
+export const maxDuration = 300;
+
 export async function POST(request: NextRequest) {
   const backendUrl = (
     process.env.CHAT_BACKEND_URL || 'http://localhost:3000'

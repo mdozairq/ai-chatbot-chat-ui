@@ -13,6 +13,12 @@ type Message = {
   image?: string;
   imageNote?: string;
   error?: boolean;
+  retry?: {
+    prompt: string;
+    image?: { name: string; dataUrl: string };
+    userMessageId: string;
+    conversationId?: string;
+  };
 };
 
 type ConversationSummary = {
@@ -40,6 +46,7 @@ type WorkspaceFile = { id: string; name: string; content: string };
 type WorkspaceMode = "preview" | "edit";
 
 type StreamEvent =
+  | { type: "start"; requestId: string; conversationId: string }
   | { type: "delta"; text: string }
   | { type: "done"; requestId: string; conversationId: string; model: string; usage: { totalTokens: number } }
   | { type: "error"; message: string };
@@ -110,8 +117,8 @@ async function loadKnownConversations(): Promise<ConversationSummary[]> {
   return Array.isArray(envelope.data) ? envelope.data as ConversationSummary[] : [];
 }
 
-async function loadConversationTurns(conversationId: string): Promise<SavedTurn[]> {
-  const response = await fetch(`/api/chat/history?conversationId=${encodeURIComponent(conversationId)}`, { cache: "no-store" });
+async function loadConversationTurns(conversationId: string, signal?: AbortSignal): Promise<SavedTurn[]> {
+  const response = await fetch(`/api/chat/history?conversationId=${encodeURIComponent(conversationId)}`, { cache: "no-store", signal });
   if (!response.ok) throw new Error("Could not load this conversation.");
   const envelope = await response.json() as { data?: unknown };
   return Array.isArray(envelope.data) ? envelope.data as SavedTurn[] : [];
@@ -164,6 +171,7 @@ export default function Home() {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const workspaceFileRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
   const googleButtonRef = useRef<HTMLDivElement | null>(null);
   const googleInitializedRef = useRef(false);
   const signInCallbackRef = useRef<(credential: string) => void>(() => undefined);
@@ -283,6 +291,21 @@ export default function Home() {
 
   function updateMessage(id: string, update: (message: Message) => Message) {
     setMessages((current) => current.map((message) => message.id === id ? update(message) : message));
+  }
+
+  function retryMessage(message: Message) {
+    const retry = message.retry;
+    if (!retry || isLoading) return;
+    setMessages((current) => current.filter((item) => item.id !== message.id && item.id !== retry.userMessageId));
+    setInput(retry.prompt);
+    setImage(retry.image ?? null);
+    setConversationId(retry.conversationId);
+    setNotice("");
+    if (retry.conversationId) rememberConversation(retry.conversationId);
+    else {
+      try { localStorage.removeItem(activeConversationKey); } catch { /* Browser storage may be unavailable. */ }
+    }
+    requestAnimationFrame(() => composerFormRef.current?.requestSubmit());
   }
 
   function resetChat() {
@@ -446,7 +469,13 @@ export default function Home() {
     };
     const assistantId = crypto.randomUUID();
     const imageDataUrl = image?.dataUrl;
-    setMessages((current) => [...current, userMessage, { id: assistantId, role: "assistant", content: "" }]);
+    const retryDetails = {
+      prompt: userMessage.content,
+      ...(image ? { image } : {}),
+      userMessageId: userMessage.id,
+      ...(conversationId ? { conversationId } : {}),
+    };
+    setMessages((current) => [...current, userMessage, { id: assistantId, role: "assistant", content: "", retry: retryDetails }]);
     setInput("");
     setImage(null);
     setNotice("");
@@ -458,7 +487,25 @@ export default function Home() {
     controllerRef.current = controller;
     let fullReply = "";
     let receivedDone = false;
+    let activeRequestId: string | undefined;
+    let activeConversationId = conversationId;
     let buffer = "";
+    let paintTimer: number | undefined;
+
+    const flushReply = () => {
+      if (paintTimer !== undefined) {
+        window.clearTimeout(paintTimer);
+        paintTimer = undefined;
+      }
+      updateMessage(assistantId, (message) => ({ ...message, content: fullReply }));
+    };
+    const scheduleReplyPaint = () => {
+      if (paintTimer !== undefined) return;
+      paintTimer = window.setTimeout(() => {
+        paintTimer = undefined;
+        updateMessage(assistantId, (message) => ({ ...message, content: fullReply }));
+      }, 50);
+    };
 
     const handleBlock = (block: string) => {
       const data = block
@@ -468,14 +515,21 @@ export default function Home() {
         .join("\n");
       if (!data || data === "[DONE]") return;
       const payload = JSON.parse(data) as StreamEvent;
-      if (payload.type === "delta") {
+      if (payload.type === "start") {
+        activeRequestId = payload.requestId;
+        activeConversationId = payload.conversationId;
+        setConversationId(payload.conversationId);
+        rememberConversation(payload.conversationId);
+      } else if (payload.type === "delta") {
         fullReply += payload.text;
-        updateMessage(assistantId, (message) => ({ ...message, content: fullReply }));
+        scheduleReplyPaint();
       } else if (payload.type === "done") {
         receivedDone = true;
+        activeConversationId = payload.conversationId;
         setConversationId(payload.conversationId);
         rememberConversation(payload.conversationId);
         setUsageLabel(`${payload.model} · ${payload.usage.totalTokens.toLocaleString()} tokens`);
+        flushReply();
       } else if (payload.type === "error") {
         throw new Error(payload.message);
       }
@@ -516,7 +570,7 @@ export default function Home() {
         const envelope = await response.json() as { data?: CompleteResult } & CompleteResult;
         const result: CompleteResult = envelope.data ?? envelope;
         fullReply = result.reply ?? "";
-        updateMessage(assistantId, (message) => ({ ...message, content: fullReply }));
+        updateMessage(assistantId, (message) => ({ ...message, content: fullReply, retry: undefined, error: false }));
         if (result.conversationId) {
           setConversationId(result.conversationId);
           rememberConversation(result.conversationId);
@@ -537,17 +591,56 @@ export default function Home() {
       consumeStreamChunk(decoder.decode());
       if (buffer.trim()) handleBlock(buffer);
       if (!receivedDone) throw new Error("The response stream ended before completion.");
+      flushReply();
+      updateMessage(assistantId, (message) => ({ ...message, retry: undefined, error: false }));
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
+        flushReply();
         updateMessage(assistantId, (message) => ({ ...message, content: fullReply || "Generation stopped." }));
       } else if (receivedDone) {
-        updateMessage(assistantId, (current) => ({ ...current, content: fullReply, error: false }));
+        flushReply();
+        updateMessage(assistantId, (current) => ({ ...current, content: fullReply, error: false, retry: undefined }));
       } else {
-        const message = error instanceof Error ? error.message : "Something went wrong.";
-        updateMessage(assistantId, (current) => ({ ...current, content: fullReply || message, error: !fullReply }));
-        if (fullReply) setNotice(message);
+        let recovered = false;
+        if (activeRequestId && activeConversationId) {
+          try {
+            const turns = await loadConversationTurns(activeConversationId, AbortSignal.timeout(10_000));
+            const saved = turns.find((turn) => turn.requestId === activeRequestId);
+            if (saved?.status === "succeeded" && typeof saved.response?.reply === "string") {
+              fullReply = saved.response.reply;
+              receivedDone = true;
+              setConversationId(activeConversationId);
+              rememberConversation(activeConversationId);
+              setUsageLabel(`${saved.resolvedModel ?? "Model"} · ${(saved.tokenUsage?.totalTokens ?? 0).toLocaleString()} tokens`);
+              flushReply();
+              updateMessage(assistantId, (message) => ({ ...message, content: fullReply, retry: undefined, error: false }));
+              recovered = true;
+            }
+          } catch {
+            // Keep the failed prompt and offer a one-tap retry when history is offline.
+          }
+        }
+        if (!recovered) {
+          const errorMessage = error instanceof Error ? error.message : "Connection interrupted.";
+          const connectionDropped = /load failed|network|fetch|connection|interrupted/i.test(errorMessage);
+          flushReply();
+          updateMessage(assistantId, (current) => ({
+            ...current,
+            content: fullReply || (connectionDropped
+              ? "The connection dropped before Ozzy finished. Your prompt is saved here."
+              : errorMessage),
+            error: !fullReply,
+            retry: { ...retryDetails, ...(activeConversationId ? { conversationId: activeConversationId } : {}) },
+          }));
+          setNotice(fullReply
+            ? "Connection interrupted. Try again to finish the response."
+            : connectionDropped
+              ? "Connection interrupted. Your prompt is ready to retry."
+              : "Ozzy could not finish this response. You can try again.");
+        }
       }
     } finally {
+      if (paintTimer !== undefined) window.clearTimeout(paintTimer);
       if (controllerRef.current === controller) {
         controllerRef.current = null;
         setIsLoading(false);
@@ -729,10 +822,13 @@ export default function Home() {
                             )
                           ) : message.content}
                         </div>
-                      ) : <div className="typing-dots"><span /><span /><span /></div>}
+                      ) : <div className="typing-dots" role="status" aria-label="Ozzy is preparing a response"><span /><span /><span /><span className="typing-label">Ozzy is thinking…</span></div>}
                     </div>
-                    {message.role === "assistant" && message.content && !message.error && (
-                      <div className="message-actions"><button onClick={() => void copyMessage(message)}>{copiedId === message.id ? "Copied ✓" : "Copy ↗"}</button></div>
+                    {message.role === "assistant" && (message.retry || (message.content && !message.error)) && (
+                      <div className="message-actions">
+                        {message.content && !message.error && <button onClick={() => void copyMessage(message)}>{copiedId === message.id ? "Copied ✓" : "Copy ↗"}</button>}
+                        {message.retry && <button className="retry-action" onClick={() => retryMessage(message)} disabled={isLoading}>↻ Try again</button>}
+                      </div>
                     )}
                   </div>
                 </article>
@@ -746,7 +842,7 @@ export default function Home() {
           {notice && <div className="notice">{notice}</div>}
           {usageLabel && <div className="usage-label">Last response · {usageLabel}</div>}
           {image && <div className="attachment-preview"><Image src={image.dataUrl} alt="Selected attachment" width={30} height={30} unoptimized /><span>{image.name}</span><button onClick={() => setImage(null)} aria-label="Remove image">×</button></div>}
-          <form className="composer" onSubmit={sendMessage}>
+          <form ref={composerFormRef} className="composer" onSubmit={sendMessage}>
             <textarea
               ref={textareaRef}
               rows={1}

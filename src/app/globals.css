@@ -146,6 +146,9 @@ button:disabled { cursor: not-allowed; }
 .message-actions { display: flex; gap: 10px; margin-top: 5px; }
 .message-actions button { padding: 3px 2px; border: 0; color: #a0a4af; background: transparent; font-size: 10px; }
 .message-actions button:hover { color: #6557c9; }
+.retry-action { min-height: 38px; padding: 0 10px !important; border: 1px solid #d8d2f5 !important; border-radius: 8px; color: #5b4bc4 !important; background: #f7f5ff !important; font-weight: 650; }
+.retry-action:disabled { opacity: .5; }
+.typing-dots .typing-label { width: auto; height: auto; margin-left: 6px; border-radius: 0; color: #8b8e9a; background: transparent; font-size: 11px; animation: none; }
 .typing-dots { display: flex; gap: 4px; padding: 8px 0; }
 .typing-dots span { width: 5px; height: 5px; border-radius: 50%; background: #a39bdc; animation: pulse 1s ease-in-out infinite; }
 .typing-dots span:nth-child(2) { animation-delay: .15s; }
@@ -429,3 +432,6 @@ html[data-theme="light"] {
   --canvas: #fafbfc;
   --sidebar: #f3f4f8;
 }
+
+html[data-theme="dark"] .retry-action { border-color: #514987 !important; color: #c2baff !important; background: #242136 !important; }
+html[data-theme="dark"] .typing-dots .typing-label { color: #9699a7; }
