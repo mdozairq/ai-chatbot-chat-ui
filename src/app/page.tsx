@@ -461,9 +461,13 @@ export default function Home() {
     let buffer = "";
 
     const handleBlock = (block: string) => {
-      const dataLine = block.split("\n").find((line) => line.startsWith("data:"));
-      if (!dataLine) return;
-      const payload = JSON.parse(dataLine.slice(5).trim()) as StreamEvent;
+      const data = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      if (!data || data === "[DONE]") return;
+      const payload = JSON.parse(data) as StreamEvent;
       if (payload.type === "delta") {
         fullReply += payload.text;
         updateMessage(assistantId, (message) => ({ ...message, content: fullReply }));
@@ -474,6 +478,16 @@ export default function Home() {
         setUsageLabel(`${payload.model} · ${payload.usage.totalTokens.toLocaleString()} tokens`);
       } else if (payload.type === "error") {
         throw new Error(payload.message);
+      }
+    };
+
+    const consumeStreamChunk = (chunk: string) => {
+      buffer += chunk;
+      while (true) {
+        const separator = /\r?\n\r?\n/.exec(buffer);
+        if (!separator || separator.index === undefined) break;
+        handleBlock(buffer.slice(0, separator.index));
+        buffer = buffer.slice(separator.index + separator[0].length);
       }
     };
 
@@ -518,17 +532,16 @@ export default function Home() {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split("\n\n");
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) handleBlock(block);
+        consumeStreamChunk(decoder.decode(value, { stream: true }));
       }
-      buffer += decoder.decode();
+      consumeStreamChunk(decoder.decode());
       if (buffer.trim()) handleBlock(buffer);
       if (!receivedDone) throw new Error("The response stream ended before completion.");
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
         updateMessage(assistantId, (message) => ({ ...message, content: fullReply || "Generation stopped." }));
+      } else if (receivedDone) {
+        updateMessage(assistantId, (current) => ({ ...current, content: fullReply, error: false }));
       } else {
         const message = error instanceof Error ? error.message : "Something went wrong.";
         updateMessage(assistantId, (current) => ({ ...current, content: fullReply || message, error: !fullReply }));
