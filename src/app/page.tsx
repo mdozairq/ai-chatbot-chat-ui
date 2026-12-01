@@ -475,7 +475,7 @@ export default function Home() {
       userMessageId: userMessage.id,
       ...(conversationId ? { conversationId } : {}),
     };
-    setMessages((current) => [...current, userMessage, { id: assistantId, role: "assistant", content: "", retry: retryDetails }]);
+    setMessages((current) => [...current, userMessage, { id: assistantId, role: "assistant", content: "" }]);
     setInput("");
     setImage(null);
     setNotice("");
@@ -763,7 +763,7 @@ export default function Home() {
         <div className="conversation" aria-live="polite">
           {messages.length === 0 ? (
             <div className="welcome">
-              <div className="welcome-orb"><span>✳</span></div>
+              <div className="welcome-orb"><span>o</span></div>
               <div className="eyebrow">YOUR OZZY WORKSPACE</div>
               <h1>A clear answer<br />starts with a good question.</h1>
               <p>Ask anything, explore an idea, or drop in an image to get started.</p>
@@ -780,7 +780,7 @@ export default function Home() {
             <div className="message-list">
               {messages.map((message) => (
                 <article key={message.id} className={`message-row ${message.role === "user" ? "message-user" : "message-assistant"}`}>
-                  {message.role === "assistant" && <div className="message-avatar">✳</div>}
+                  {message.role === "assistant" && <div className="message-avatar">o</div>}
                   <div className="message-column">
                     <div className="message-author">{message.role === "user" ? "You" : "Ozzy"}</div>
                     <div className={`message-bubble ${message.role === "user" ? "user-bubble" : "assistant-bubble"} ${message.error ? "error-bubble" : ""}`}>
@@ -826,7 +826,7 @@ export default function Home() {
                     </div>
                     {message.role === "assistant" && (message.retry || (message.content && !message.error)) && (
                       <div className="message-actions">
-                        {message.content && !message.error && <button onClick={() => void copyMessage(message)}>{copiedId === message.id ? "Copied ✓" : "Copy ↗"}</button>}
+                        {message.content && !message.error && <button onClick={() => void copyMessage(message)}>{copiedId === message.id ? "Copied ✓" : "Copy"}</button>}
                         {message.retry && <button className="retry-action" onClick={() => retryMessage(message)} disabled={isLoading}>↻ Try again</button>}
                       </div>
                     )}
